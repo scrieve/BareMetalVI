@@ -1,15 +1,23 @@
-//! Steam Link's virtual Xbox pad, read through HID.
+//! Steam Link's virtual Xbox pad, read through HID, and the GTA6 Stream app's
+//! pad, read over UDP.
 //!
 //! While a Steam Link client is connected, macOS carries the client's pad as a
 //! virtual Xbox 360 gamepad. `GCController.controllers` lists an
 //! extended-gamepad profile for it, but the profile never reports a press or a
 //! stick move, so `poll_controller` takes this reader's state when the
 //! GameController snapshot is idle (#1114).
+//!
+//! The GTA6 Stream iOS app sends the phone's pad to UDP 19876, 16 bytes
+//! big-endian: magic 0x4750, buttons (A, B, X, Y, Up, Down, Left, Right, LB,
+//! RB, LS, RS, Menu, View), left_x, left_y (up positive), right_x, right_y,
+//! left_trigger, right_trigger. A fresh packet wins over both other sources.
 
 use std::ffi::c_void;
+use std::net::UdpSocket;
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use baremetal_hle::modules::gameinput::ControllerSnapshot;
 use objc2_core_foundation::{CFBoolean, CFDictionary, CFNumber, CFRunLoop, CFString};
@@ -22,6 +30,15 @@ const PAGE_BUTTON: u32 = 0x09;
 /// Latest state of the virtual pad; `None` while none is attached.
 static PAD: Mutex<Option<ControllerSnapshot>> = Mutex::new(None);
 
+/// Latest packet from the GTA6 Stream app and when it arrived.
+static NET: Mutex<Option<(ControllerSnapshot, Instant)>> = Mutex::new(None);
+
+/// A phone pad not heard from for this long is gone: sticks zero, buttons up.
+const NET_STALE: Duration = Duration::from_millis(1500);
+/// The port the GTA6 Stream iOS app sends to.
+const NET_PORT: u16 = 19876;
+const NET_MAGIC: u16 = 0x4750;
+
 /// The attached virtual pad the reader follows (its address, 0 for none).
 static VIRTUAL: AtomicUsize = AtomicUsize::new(0);
 
@@ -30,8 +47,14 @@ fn pad() -> std::sync::MutexGuard<'static, Option<ControllerSnapshot>> {
     PAD.lock().unwrap_or_else(|poison| poison.into_inner())
 }
 
-/// The virtual pad's state when one is attached.
+/// The live pad: the phone's while its packets are fresh, else the virtual
+/// pad's while one is attached.
 pub(crate) fn snapshot() -> Option<ControllerSnapshot> {
+    if let Some((state, at)) = *NET.lock().unwrap_or_else(|poison| poison.into_inner())
+        && at.elapsed() < NET_STALE
+    {
+        return Some(state);
+    }
     *pad()
 }
 
@@ -47,6 +70,83 @@ pub(crate) fn start() {
     if let Err(error) = spawned {
         tracing::warn!(%error, "controller: HID pad reader did not start");
     }
+    let spawned = std::thread::Builder::new()
+        .name("netpad".into())
+        .spawn(read_net_pad);
+    if let Err(error) = spawned {
+        tracing::warn!(%error, "controller: net pad reader did not start");
+    }
+}
+
+/// Reads the GTA6 Stream app's UDP pad until the process exits.
+fn read_net_pad() {
+    let socket = match UdpSocket::bind(("0.0.0.0", NET_PORT)) {
+        Ok(socket) => socket,
+        Err(error) => {
+            tracing::warn!(%error, "controller: net pad cannot bind UDP {NET_PORT}");
+            return;
+        }
+    };
+    static ATTACHED: AtomicBool = AtomicBool::new(false);
+    let mut packet = [0u8; 16];
+    loop {
+        match socket.recv_from(&mut packet) {
+            Ok((16, _)) => {
+                let Some(state) = decode_net(&packet) else {
+                    continue;
+                };
+                if !ATTACHED.swap(true, Ordering::Relaxed) {
+                    tracing::info!("controller: iPhone pad attached (GTA6 Stream)");
+                }
+                *NET.lock().unwrap_or_else(|poison| poison.into_inner()) =
+                    Some((state, Instant::now()));
+            }
+            Ok(_) => {}
+            Err(error) => {
+                tracing::warn!(%error, "controller: net pad receive failed");
+                std::thread::sleep(Duration::from_millis(200));
+            }
+        }
+    }
+}
+
+/// One 16-byte packet from the GTA6 Stream app as a controller snapshot, or
+/// `None` when the magic does not match.
+fn decode_net(packet: &[u8; 16]) -> Option<ControllerSnapshot> {
+    if u16::from_be_bytes([packet[0], packet[1]]) != NET_MAGIC {
+        return None;
+    }
+    let bits = u16::from_be_bytes([packet[2], packet[3]]);
+    let bit = |n: u16| bits & (1 << n) != 0;
+    let stick = |high: usize, low: usize| {
+        f32::from(i16::from_be_bytes([packet[high], packet[low]])) / 32767.0
+    };
+    let trigger = |high: usize, low: usize| {
+        u16::from_be_bytes([packet[high], packet[low]]) as f32 / 65535.0
+    };
+    Some(ControllerSnapshot {
+        a: bit(0),
+        b: bit(1),
+        x: bit(2),
+        y: bit(3),
+        up: bit(4),
+        down: bit(5),
+        left: bit(6),
+        right: bit(7),
+        left_shoulder: bit(8),
+        right_shoulder: bit(9),
+        left_stick: bit(10),
+        right_stick: bit(11),
+        menu: bit(12),
+        view: bit(13),
+        left_trigger: trigger(12, 13),
+        right_trigger: trigger(14, 15),
+        left_x: stick(4, 5),
+        left_y: stick(6, 7),
+        right_x: stick(8, 9),
+        right_y: stick(10, 11),
+        ..ControllerSnapshot::default()
+    })
 }
 
 /// Reads virtual gamepads on this thread's run loop until the process exits.
@@ -283,5 +383,25 @@ mod tests {
         apply(&mut s, 0x0c, 0xe9, 1, 0, 1);
         apply(&mut s, PAGE_BUTTON, 20, 1, 0, 1);
         assert_eq!(s, ControllerSnapshot::default());
+    }
+
+    #[test]
+    fn net_pad_packet_decodes() {
+        let mut p = [0u8; 16];
+        p[0..2].copy_from_slice(&NET_MAGIC.to_be_bytes());
+        p[2..4].copy_from_slice(&(0b1u16 | 1 << 9 | 1 << 12).to_be_bytes());
+        p[4..6].copy_from_slice(&32767i16.to_be_bytes());
+        p[6..8].copy_from_slice(&(-32767i16).to_be_bytes());
+        p[12..14].copy_from_slice(&65535u16.to_be_bytes());
+        let s = decode_net(&p).unwrap();
+        assert!(s.a && s.right_shoulder && s.menu);
+        assert!(!s.b && !s.x && !s.y && !s.view && !s.up && !s.down);
+        assert_eq!(s.left_x, 1.0);
+        assert_eq!(s.left_y, -1.0);
+        assert_eq!(s.left_trigger, 1.0);
+        assert_eq!(s.right_trigger, 0.0);
+        assert_eq!(s.right_x, 0.0);
+        p[0] = 0;
+        assert!(decode_net(&p).is_none());
     }
 }
