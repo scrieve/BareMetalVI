@@ -302,9 +302,8 @@ unsafe fn open(layer: *mut std::ffi::c_void, remember_frame: bool) -> Result<Ret
             }
         }
         let _: () = msg_send![app, activateIgnoringOtherApps: Bool::YES];
-        if std::env::var("BAREMETAL_SETTINGS_WINDOW_MODE").as_deref() == Ok("fullscreen") {
-            let _: () = msg_send![&*window, toggleFullScreen: std::ptr::null::<AnyObject>()];
-        }
+        // Full screen is asked for in the run loop: the request here, before
+        // AppKit has pumped events, is dropped.
         Ok(window)
     }
 }
@@ -1145,6 +1144,11 @@ unsafe fn event_loop(
     // SAFETY: AppKit owns the indicator as a subview of the game's window.
     let mut startup_loading = NonNull::new(unsafe { bm_startup_loading_attach(window) });
     let mut bar: Option<(Bar, std::time::Instant)> = None;
+    // The saved full screen mode: ask again once the run loop has pumped for
+    // a moment (the request made while opening the window is dropped).
+    let mut fullscreen_at = (std::env::var("BAREMETAL_SETTINGS_WINDOW_MODE").as_deref()
+        == Ok("fullscreen"))
+    .then(|| Instant::now() + std::time::Duration::from_millis(400));
     loop {
         let go_on = autoreleasepool(|_| {
             // SAFETY: AppKit calls on the main thread.
@@ -1169,6 +1173,10 @@ unsafe fn event_loop(
                     let _: () = msg_send![app, sendEvent: event];
                 }
                 let now = Instant::now();
+                if fullscreen_at.is_some_and(|at| now >= at) {
+                    fullscreen_at = None;
+                    let _: () = msg_send![window, toggleFullScreen: std::ptr::null::<AnyObject>()];
+                }
                 if let Some(remember) = frame_preference.change(now, None) {
                     set_frame_autosave(window, remember);
                 }
