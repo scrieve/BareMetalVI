@@ -673,6 +673,10 @@ pub struct Title<B: PresentBackend + super::host::DescriptorBackend> {
     pub(super) held_reval_scratch: super::textures::bake::HeldRevalScratch<B>,
     #[cfg(target_os = "macos")]
     pub(super) held_scanned: HashMap<usize, (std::rc::Weak<NativeList<B>>, u64, super::textures::bake::HeapFound<B>, u64, Vec<super::textures::bake::BufRec>, u32, super::textures::bake::HeldDeps<B>)>,
+    /// Frame in which a held segment's cached scan was last revalidated (`BAREMETAL_BAKE_HELD_ONCE_FRAME=0`
+    /// turns the per-frame guard off).
+    #[cfg(target_os = "macos")]
+    pub(super) held_checked_frame: HashMap<usize, u64>,
     /// Keys of textures currently in the fast per-submission probe set (`hot_until > 0`).
     pub(super) hot_keys: Vec<usize>,
     /// Round-robin cursor into `hot_keys` when the time budget ends before all are probed.
@@ -880,6 +884,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             held_reval_scratch: Default::default(),
             #[cfg(target_os = "macos")]
             held_scanned: Default::default(),
+            #[cfg(target_os = "macos")]
+            held_checked_frame: Default::default(),
             hot_keys: Vec::new(),
             hot_cursor: 0,
             probe_frame: (u64::MAX, std::time::Duration::ZERO),

@@ -3519,6 +3519,12 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         };
         let serial = self.sync_serial;
         let pool_gen = self.host.memory().generation();
+        // Off by default: skipping the re-hash also skips seeing a within-frame rewrite of the
+        // buffers a held segment reads (texture_tests::a_held_segment_is_scanned_once_and_its_indices_found_again).
+        static ONCE_FRAME: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let once_frame = *ONCE_FRAME
+            .get_or_init(|| std::env::var("BAREMETAL_BAKE_HELD_ONCE_FRAME").as_deref() == Ok("1"));
+        let frame = crate::frame::current();
         let mut cache = std::mem::take(&mut self.held_scanned);
         // A buffer's hash once per submission, whichever segments list it; table record ranges
         // likewise, since many held segments bind the same ranges.
@@ -3564,16 +3570,22 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                     && serial.saturating_sub(e.1) <= age
             }) {
                 Some(e) if !probe => {
-                    if self.held_unchanged(
-                        &e.4,
-                        &e.6,
-                        hashed,
-                        records_hashed,
-                        scratch,
-                        sub_fast,
-                        reval_tlb,
-                        readable_heaps,
-                    ) {
+                    let checked = once_frame && self.held_checked_frame.get(&key) == Some(&frame);
+                    if checked
+                        || self.held_unchanged(
+                            &e.4,
+                            &e.6,
+                            hashed,
+                            records_hashed,
+                            scratch,
+                            sub_fast,
+                            reval_tlb,
+                            readable_heaps,
+                        )
+                    {
+                        if once_frame {
+                            self.held_checked_frame.insert(key, frame);
+                        }
                         revalidated += 1;
                         Some(&e.2)
                     } else {
@@ -3626,6 +3638,11 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         sub.clear_reuse(self.host.memory(), false);
         self.held_scan_scratch = Some(sub);
         self.held_scanned = cache;
+        if once_frame {
+            let scanned = &self.held_scanned;
+            self.held_checked_frame
+                .retain(|k, f| scanned.contains_key(k) && *f + 1 >= frame);
+        }
         // The lists themselves are not kept alive past the scan.
         rs.held.clear();
         self.held_reval_scratch = rs;
